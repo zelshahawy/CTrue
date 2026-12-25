@@ -12,3 +12,5 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: leanprover/lean-action@v1
+      - name: Test chapters 1 and 2
+        run: python3 -B tests/writing-a-c-compiler-tests/test_compiler .lake/build/bin/ctrue --chapter 2 --expected-error-codes 1

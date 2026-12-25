@@ -13,10 +13,6 @@ inductive Stage where
   | full
 deriving Repr, DecidableEq, Inhabited
 
-def Stage.isDryRun : Stage → Bool
-  | .lex | .parse | .validate | .tacky | .codegen => true
-  | .assembly | .object | .full => false
-
 structure Options where
   input : System.FilePath := ""
   stage : Stage := .full
@@ -49,83 +45,53 @@ def parseArgs (args : List String) : Except String Options := do
   if opts.input.extension != some "c" then throw s!"input must be a .c file: {opts.input}"
   return opts
 
-def hostArchArgs : Array String :=
-  if System.Platform.isOSX && System.Platform.target.startsWith "arm64" then
-    #["-arch", "x86_64"] -- my best effort to make this work in non x86 machines.
+private def runCC (args : Array String) (stdin : Option String := none) : IO String :=
+  if System.Platform.isOSX then
+    IO.Process.run { cmd := "/usr/bin/clang", args := #["-arch", "x86_64"] ++ args } stdin
   else
-    #[]
+    IO.Process.run { cmd := "gcc", args } stdin
 
-def runCmd (cmd : String) (args : Array String) : IO (Except String Unit) := do
-  let out ← IO.Process.output { cmd, args }
-  if out.exitCode == 0 then
-    return .ok ()
-  else
-    return .error s!"{cmd} failed with exit code {out.exitCode}\n{out.stderr}"
-
-private def runTacky (ast : Program) : IO Tacky.Program :=
+-- Keep Lean from skipping IR generation when --tacky discards the result.
+@[noinline] private def runTacky (ast : Program) : IO Tacky.Program :=
   pure (generateTacky ast)
+
+private def compile (opts : Options) : IO Unit := do
+  let input := opts.input
+  let src ← runCC #["-E", "-P", input.toString]
+  let tokens ← IO.ofExcept (lex src)
+  if opts.stage == .lex then return
+
+  let ast ← IO.ofExcept (parse tokens)
+  if opts.stage == .parse || opts.stage == .validate then return
+
+  let tacky ← runTacky ast
+  if opts.stage == .tacky then return
+
+  let asm ← IO.ofExcept (codegen tacky)
+  if opts.stage == .codegen then return
+
+  let assembly ← IO.ofExcept (emitProgram hostTarget asm)
+  if opts.stage == .assembly then
+    IO.FS.writeFile (input.withExtension "s") assembly
+  else
+    let output := input.withExtension (if opts.stage == .object then "o" else "")
+    let flags := if opts.stage == .object then #["-c"] else #[]
+    discard <| runCC (flags ++ #["-x", "assembler", "-", "-o", output.toString]) assembly
+
+  IO.FS.writeFile "lexer_result.txt" tokens.toString
+  IO.FS.writeFile "parser_result.txt" (toString ast)
+  IO.FS.writeFile "codegen_result.txt" (toString asm)
 
 def cli (args : List String) : IO UInt32 := do
   match parseArgs args with
   | .error msg =>
-      IO.eprintln s!"ctrue: {msg}"
-      IO.eprintln usage
-      return 1
+    IO.eprintln s!"ctrue: {msg}"
+    IO.eprintln usage
+    return 1
   | .ok opts =>
-    let input := opts.input
-    let preprocessed := input.withExtension "i"
-
-    match ← runCmd "gcc" #["-E", "-P", input.toString, "-o", preprocessed.toString] with
-    | .error msg => IO.eprintln s!"ctrue: {msg}"; return 1
-    | .ok () => pure ()
-    let src ← IO.FS.readFile preprocessed
-    IO.FS.removeFile preprocessed
-
-    match lex src with
-    | .error msg =>
-        IO.eprintln s!"{input}:{msg}"
-        return 1
-    | .ok tokens =>
-      if !opts.stage.isDryRun then
-        IO.FS.writeFile "lexer_result.txt" tokens.toString
-      if opts.stage == .lex then
-        return 0
-
-      match parse tokens with
-      | .error msg =>
-          IO.eprintln s!"{input}: {msg}"
-          return 1
-      | .ok ast =>
-        if !opts.stage.isDryRun then
-          IO.FS.writeFile "parser_result.txt" (toString ast)
-        if opts.stage == .parse then
-          return 0
-
-        let tacky ← runTacky ast
-        if opts.stage == .tacky then
-          return 0
-
-        match codegen tacky with
-        | .error msg =>
-            IO.eprintln s!"{input}: {msg}"
-            return 1
-        | .ok asm =>
-        if !opts.stage.isDryRun then
-          IO.FS.writeFile "codegen_result.txt" (toString asm)
-        if opts.stage == .codegen then
-          return 0
-
-        let assemblyPath := input.withExtension "s"
-        IO.FS.writeFile assemblyPath (emitProgram hostTarget asm)
-        if opts.stage == .assembly then
-          return 0
-
-        let outputPath :=
-          if opts.stage == .object then input.withExtension "o" else input.withExtension ""
-        let compileOnly := if opts.stage == .object then #["-c"] else #[]
-        let result ← runCmd "gcc"
-          (hostArchArgs ++ compileOnly ++ #[assemblyPath.toString, "-o", outputPath.toString])
-        IO.FS.removeFile assemblyPath
-        match result with
-        | .error msg => IO.eprintln s!"ctrue: {msg}"; return 1
-        | .ok () => return 0
+    try
+      compile opts
+      return 0
+    catch err =>
+      IO.eprintln s!"{opts.input}: {err}"
+      return 1
